@@ -639,6 +639,7 @@ def main():
                        "arch": os.environ.get("TORCH_CUDA_ARCH_LIST"), "packages": packages,
                        "build_env": {k: os.environ.get(k) for k in (
                            "CC", "CXX", "CUDA_HOME", "CUDACXX", "CUDAHOSTCXX", "NVCC_CCBIN",
+                           "SINDRE_BUILD_IMAGE", "SINDRE_BUILD_PYTHON",
                            "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "NVCC_FLAGS",
                            "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "CMAKE_ARGS", "CMAKE_TOOLCHAIN_FILE",
                            "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")},

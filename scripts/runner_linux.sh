@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Host dispatcher; never build against a newer glibc and never modify the host.
+set -euo pipefail
+source /etc/os-release
+echo "Host: ${PRETTY_NAME:-unknown}; libc: $(getconf GNU_LIBC_VERSION); arch: $(uname -m)"
+[[ "$(uname -m)" == x86_64 ]] || { echo "::error::Linux release build requires x86_64"; exit 1; }
+case "${SINDRE_LINUX_MODE:-auto}" in
+  auto)
+    if [[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" == 22.04 && "$(getconf GNU_LIBC_VERSION)" == "glibc 2.35" ]]; then
+      exec bash scripts/runner_build.sh
+    fi ;;
+  container) ;; # Explicit option for repeatable builds even on a Jammy host.
+  *) echo "::error::SINDRE_LINUX_MODE must be auto or container"; exit 2 ;;
+esac
+
+project="${SINDRE_PROJECT:-/home/elos/project/sindre_ext}"
+[[ -d "$project" ]] || { echo "::error::Specified project directory does not exist: $project"; exit 1; }
+project="$(realpath "$project")"
+mkdir -p "$project/wheels"
+workspace="$(pwd -P)"
+# Run only with an already configured Docker daemon; no sudo, installer, or restart.
+command -v docker >/dev/null && docker info >/dev/null 2>&1 || {
+  echo "::error::Docker is unavailable to the runner. Ubuntu 22.04 container builds require existing Docker and NVIDIA Container Toolkit access."; exit 1;
+}
+# stdin Dockerfile: no repository files or host credentials are included in the build context.
+recipe=scripts/linux-cuda.Dockerfile
+image="sindre-ext-cuda128-jammy:$(sha256sum "$recipe" | cut -c1-16)"
+docker build --platform linux/amd64 -t "$image" - < "$recipe"
+image_id="$(docker image inspect --format '{{.Id}}' "$image")"
+echo "Build image $image ($image_id)"
+
+# Probe real GPU passthrough before any native component compilation.
+docker run --rm --gpus all --entrypoint nvidia-smi "$image_id" \
+  --query-gpu=index,name,driver_version,memory.total --format=csv || {
+  echo "::error::GPU passthrough unavailable; check NVIDIA Container Toolkit and runner Docker permissions."; exit 1;
+}
+
+# Bind only the Actions checkout and existing wheel storage. Match the runner uid
+# so build output and caches remain writable by the runner. Do not bind AI venv,
+# host system libraries, Docker socket, or the user's home.
+docker run --rm --gpus all --shm-size=4g \
+  --user "$(id -u):$(id -g)" \
+  --mount "type=bind,source=$workspace,target=/workspace/sindre_ext" \
+  --mount "type=bind,source=$project/wheels,target=/sindre-project/wheels" \
+  --workdir /workspace/sindre_ext \
+  -e HOME=/tmp/sindre-home \
+  -e SINDRE_PROJECT=/sindre-project \
+  -e SINDRE_BUILD_PYTHON=/opt/sindre-python/bin/python3.12 \
+  -e SINDRE_BUILD_IMAGE="$image_id" \
+  -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
+  -e TORCH_CUDA_ARCH_LIST -e MAX_JOBS -e CMAKE_BUILD_PARALLEL_LEVEL \
+  --entrypoint /bin/bash "$image_id" -c 'mkdir -p "$HOME"; exec bash scripts/runner_build.sh'

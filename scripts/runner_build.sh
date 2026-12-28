@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 使用 elos 指定的 AI 虚拟环境；仅从 .bashrc 补充 CUDA 路径。
+# 优先保留原 AI 环境；隔离 Jammy 容器显式提供 Python 和 CUDA。
 set -euo pipefail
 project="${SINDRE_PROJECT:-/home/elos/project/sindre_ext}"
 test -d "$project" || { echo "::error::指定项目目录不存在"; exit 1; }
@@ -11,6 +11,7 @@ flock -w 120 9 || { echo "::error::已有原生构建正在运行"; exit 1; }
 # Ubuntu 22.04 is the minimum supported Linux runtime and build sysroot.
 # Do not silently build against a newer glibc even with GCC 12.
 source /etc/os-release
+echo "Build userland: ${PRETTY_NAME:-unknown}; $(getconf GNU_LIBC_VERSION)"
 [[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" == 22.04 && "$(uname -m)" == x86_64 ]] || {
   echo "::error::Linux release builds require native Ubuntu 22.04 x86_64"; exit 1;
 }
@@ -36,9 +37,9 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export MAX_JOBS="${MAX_JOBS:-8}"
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-8}"
 # 用户明确指定的 AI 虚拟环境，不再扫描其他目录。
-py="/home/elos/.venvs/ai/bin/python"
+py="${SINDRE_BUILD_PYTHON:-/home/elos/.venvs/ai/bin/python}"
 [[ -x "$py" ]] || { echo "::error::指定 AI Python 不存在: $py"; exit 1; }
-echo "Checking AI environment: $py"
+echo "Checking build environment: $py"
 "$py" -c 'import sys,torch; print("Python",sys.version.split()[0],"Torch",torch.__version__,"CUDA",torch.version.cuda,flush=True); assert sys.version_info[:2]==(3,12), "Python ABI 需要复核"; assert torch.__version__.split("+")[0]=="2.7.1" and torch.version.cuda=="12.8", "Torch/CUDA 基线需要复核"; assert torch.cuda.is_available(), "CUDA GPU 不可用"'
 prefix="$(dirname "$(dirname "$py")")"
 mapfile -t rc_toolkits < <(python3 - <<'PY'
@@ -73,7 +74,7 @@ printf '__global__ void probe() {}\n' > "$out/compiler-probe.cu"
 "$CUDACXX" -ccbin "$CXX" -std=c++17 -arch=sm_86 -c "$out/compiler-probe.cu" -o "$out/compiler-probe.o"
 "$CUDACXX" --version
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.6;8.9;12.0+PTX}"
-echo "Selected AI Python=$py CUDA_HOME=$CUDA_HOME ARCH=$TORCH_CUDA_ARCH_LIST"
+echo "Selected build Python=$py CUDA_HOME=$CUDA_HOME ARCH=$TORCH_CUDA_ARCH_LIST"
 # 原 AI venv 直接提供 Torch；额外构建依赖只装到独立目录。
 # 从 venv 再创建 venv 不一定继承原 venv 的 site-packages，因此使用 --target。
 deps="$out/build-deps"
@@ -92,14 +93,32 @@ wheel="${wheels[0]}"
 "$py" scripts/audit_linux_abi.py "$wheel" --readelf "$(command -v readelf)" --output "$out/linux-abi-report.json"
 
 # 临时安装到独立目录，不向 AI venv 写入统一 wheel。
+testpy="$py"
 testdir="$out/test-packages"
-[[ ! -e "$testdir" ]] || { echo "::error::Test installation directory already exists"; exit 1; }
-"$py" -m pip install --no-deps --target "$testdir" "$wheel"
+runtime_deps="$out/runtime-deps"
+runtime_path="$testdir:$runtime_deps:$deps"
+if [[ -n "${SINDRE_BUILD_IMAGE:-}" ]]; then
+  # In a Jammy container, install the exact wheel in a clean venv, resolving
+  # its declared runtime dependencies. Only the image's pinned Torch and
+  # basic dependencies are inherited; never inherit the host or build-deps.
+  unset PYTHONPATH
+  export PYTHONNOUSERSITE=1
+  testenv="$(mktemp -d /tmp/sindre-runtime-XXXXXX)"
+  trap 'rm -rf "$testenv"' EXIT
+  "$py" -m venv --system-site-packages "$testenv"
+  testpy="$testenv/bin/python"
+  "$testpy" -m pip install --disable-pip-version-check "$wheel" pygltflib
+  "$testpy" -m pip check
+  "$testpy" -c 'import torch; assert torch.__version__ == "2.7.1+cu128" and torch.version.cuda=="12.8"'
+  testdir="$("$testpy" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+  runtime_path="$testdir"
+else
+  [[ ! -e "$testdir" ]] || { echo "::error::Test installation directory already exists"; exit 1; }
+  "$py" -m pip install --no-deps --target "$testdir" "$wheel"
+  "$py" -m pip install --disable-pip-version-check --target "$runtime_deps" pygltflib
+fi
 # 检查真实 cubin/PTX，而不是将构建架构声明当作二进制覆盖证明。
 "$py" scripts/audit_cuda_arch.py --root "$testdir" --cuobjdump "$CUDA_HOME/bin/cuobjdump" --output "$out/cuda-arch-report.json" --strict
-# 普通运行依赖单独安装，不将 Torch 或其他 CUDA 扩展重复安装到验收目录。
-runtime_deps="$out/runtime-deps"
-"$py" -m pip install --disable-pip-version-check --target "$runtime_deps" pygltflib
 cp tests/native_smoke.py "$out/native_smoke.py"
 cd "$out"
 export CUMM_DISABLE_JIT=1 SPCONV_DISABLE_JIT=1
@@ -112,13 +131,13 @@ export FLEX_GEMM_AUTOTUNE_CACHE_PATH="$out/flex_gemm-autotune.json"
 export TORCH_EXTENSIONS_DIR="$out/torch-extensions"
 gpu_failed=0
 for device in 0 1; do
-  if ! CUDA_VISIBLE_DEVICES="$device" "$py" -c 'import torch; assert torch.cuda.is_available() and torch.cuda.get_device_capability() in {(8,6),(8,9),(12,0)}'; then
+  if ! CUDA_VISIBLE_DEVICES="$device" "$testpy" -c 'import torch; assert torch.cuda.is_available() and torch.cuda.get_device_capability() in {(8,6),(8,9),(12,0)}'; then
     echo "::error::预期 GPU $device 不可用或不在 RTX 30/40/50 目标架构内"
     gpu_failed=1
     continue
   fi
   echo "GPU smoke device=$device"
-  if ! CUDA_VISIBLE_DEVICES="$device" PYTHONPATH="$testdir:$runtime_deps:$deps" "$py" -P - "$testdir" <<'PYTEST'
+  if ! CUDA_VISIBLE_DEVICES="$device" PYTHONPATH="$runtime_path" "$testpy" -P - "$testdir" <<'PYTEST'
 import pathlib, runpy, sys
 import torch
 import sindre_ext
