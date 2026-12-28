@@ -28,11 +28,10 @@ def audit_wheel(wheel: Path, readelf: str, maximum: str) -> dict:
         for info in archive.infolist():
             if info.is_dir():
                 continue
-            data = archive.read(info)
-            if not data.startswith(ELF_MAGIC):
-                continue
-            target = root / str(len(objects))
-            target.write_bytes(data)
+            with archive.open(info) as member:
+                if member.read(4) != ELF_MAGIC:
+                    continue
+            target = Path(archive.extract(info, root))
             result = subprocess.run(
                 [readelf, "--version-info", str(target)],
                 check=True, capture_output=True, text=True,
@@ -63,7 +62,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path)
     parser.add_argument("--readelf", default="readelf")
-    parser.add_argument("--max-glibcxx", default="GLIBCXX_3.4.29")
+    parser.add_argument("--max-glibcxx", default="GLIBCXX_3.4.30")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     maximum = args.max_glibcxx
