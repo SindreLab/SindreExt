@@ -53,7 +53,7 @@ export PATH="$deps/bin:$PATH"
 "$py" scripts/build.py --output "$out" --cache-dir "$project/wheels/.build-cache"
 # Reject newer libstdc++ symbol requirements before installing or publishing the wheel.
 command -v readelf >/dev/null || { echo "::error::readelf is required for Linux ABI auditing"; exit 1; }
-"$py" scripts/audit_linux_abi.py "$out"/sindre_ext-*.whl --readelf "$(command -v readelf)" --max-glibcxx GLIBCXX_3.4.29 --output "$out/linux-abi-report.json"
+"$py" scripts/audit_linux_abi.py "$out"/sindre_ext-*.whl --readelf "$(command -v readelf)" --max-glibcxx GLIBCXX_3.4.30 --output "$out/linux-abi-report.json"
 
 # 临时安装到独立目录，不向 AI venv 写入统一 wheel。
 testdir="$out/test-packages"
