@@ -8,6 +8,26 @@ mkdir -p "$out"
 exec > >(tee -a "$out/native-build.log") 2>&1
 exec 9>"$project/wheels/.native-build.lock"
 flock -w 120 9 || { echo "::error::已有原生构建正在运行"; exit 1; }
+# Ubuntu 22.04 is the minimum supported Linux runtime and build sysroot.
+# Do not silently build against a newer glibc even with GCC 12.
+source /etc/os-release
+[[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" == 22.04 && "$(uname -m)" == x86_64 ]] || {
+  echo "::error::Linux release builds require native Ubuntu 22.04 x86_64"; exit 1;
+}
+[[ "$(getconf GNU_LIBC_VERSION)" == "glibc 2.35" ]] || { echo "::error::Unexpected glibc"; exit 1; }
+# Use the distribution GCC 12 toolchain, not alternatives/conda/default GCC.
+export CC=/usr/bin/gcc-12 CXX=/usr/bin/g++-12 CUDAHOSTCXX=/usr/bin/g++-12
+for compiler in "$CC" "$CXX"; do
+  [[ -x "$compiler" && "$("$compiler" -dumpversion)" == 12 ]] || {
+    echo "::error::Install Ubuntu gcc-12 and g++-12 before running the build"; exit 1;
+  }
+  "$compiler" --version
+done
+# Avoid inherited alternate runtimes/sysroots and unsupported compiler overrides.
+unset LD_LIBRARY_PATH LD_PRELOAD LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH
+unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CMAKE_ARGS CMAKE_TOOLCHAIN_FILE
+unset NVCC_FLAGS NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
+export NVCC_CCBIN="$CXX"
 echo "GPU:"
 nvidia-smi
 df -h "$project"
@@ -39,7 +59,19 @@ for candidate in "${rc_toolkits[@]}" "$prefix" /usr/local/cuda-12.8 /usr/local/c
   fi
 done
 [[ -n "$CUDA_HOME" ]] || { echo "::error::未找到匹配的 CUDA Toolkit 12.8；不自动安装或覆盖系统 Toolkit"; exit 1; }
-export PATH="$(dirname "$py"):$CUDA_HOME/bin:$PATH"
+export CUDACXX="$CUDA_HOME/bin/nvcc"
+# Some upstream generators invoke gcc/g++ by name rather than honoring CC/CXX.
+compiler_bin="$out/compiler-bin"
+mkdir -p "$compiler_bin"
+ln -sfn "$CC" "$compiler_bin/gcc"
+ln -sfn "$CC" "$compiler_bin/cc"
+ln -sfn "$CXX" "$compiler_bin/g++"
+ln -sfn "$CXX" "$compiler_bin/c++"
+export PATH="$compiler_bin:$(dirname "$py"):$CUDA_HOME/bin:$PATH"
+# Compile a real CUDA translation unit with this exact host toolchain before building.
+printf '__global__ void probe() {}\n' > "$out/compiler-probe.cu"
+"$CUDACXX" -ccbin "$CXX" -std=c++17 -arch=sm_86 -c "$out/compiler-probe.cu" -o "$out/compiler-probe.o"
+"$CUDACXX" --version
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.6;8.9;12.0+PTX}"
 echo "Selected AI Python=$py CUDA_HOME=$CUDA_HOME ARCH=$TORCH_CUDA_ARCH_LIST"
 # 原 AI venv 直接提供 Torch；额外构建依赖只装到独立目录。
@@ -48,16 +80,21 @@ deps="$out/build-deps"
 mkdir -p "$deps"
 "$py" -m pip install --disable-pip-version-check --target "$deps" "setuptools>=77.0.3" wheel packaging ninja pybind11 scikit-build-core trove-classifiers cmake Cython scipy einops pccm ccimport fire psutil typing_extensions
 export PYTHONPATH="$deps"
-export PATH="$deps/bin:$PATH"
+export PATH="$compiler_bin:$deps/bin:$PATH"
 "$py" -c 'import torch; assert torch.__version__.split("+")[0]=="2.7.1" and torch.version.cuda=="12.8" and torch.cuda.is_available()'
 "$py" scripts/build.py --output "$out" --cache-dir "$project/wheels/.build-cache"
 # Reject newer libstdc++ symbol requirements before installing or publishing the wheel.
 command -v readelf >/dev/null || { echo "::error::readelf is required for Linux ABI auditing"; exit 1; }
-"$py" scripts/audit_linux_abi.py "$out"/sindre_ext-*.whl --readelf "$(command -v readelf)" --max-glibcxx GLIBCXX_3.4.30 --output "$out/linux-abi-report.json"
+shopt -s nullglob
+wheels=("$out"/sindre_ext-*.whl)
+[[ "${#wheels[@]}" == 1 ]] || { echo "::error::Expected exactly one unified wheel"; exit 1; }
+wheel="${wheels[0]}"
+"$py" scripts/audit_linux_abi.py "$wheel" --readelf "$(command -v readelf)" --output "$out/linux-abi-report.json"
 
 # 临时安装到独立目录，不向 AI venv 写入统一 wheel。
 testdir="$out/test-packages"
-"$py" -m pip install --no-deps --target "$testdir" "$out"/sindre_ext-*.whl
+[[ ! -e "$testdir" ]] || { echo "::error::Test installation directory already exists"; exit 1; }
+"$py" -m pip install --no-deps --target "$testdir" "$wheel"
 # 检查真实 cubin/PTX，而不是将构建架构声明当作二进制覆盖证明。
 "$py" scripts/audit_cuda_arch.py --root "$testdir" --cuobjdump "$CUDA_HOME/bin/cuobjdump" --output "$out/cuda-arch-report.json" --strict
 # 普通运行依赖单独安装，不将 Torch 或其他 CUDA 扩展重复安装到验收目录。
@@ -81,9 +118,29 @@ for device in 0 1; do
     continue
   fi
   echo "GPU smoke device=$device"
-  if ! CUDA_VISIBLE_DEVICES="$device" PYTHONPATH="$testdir:$runtime_deps:$deps" "$py" -P native_smoke.py; then
+  if ! CUDA_VISIBLE_DEVICES="$device" PYTHONPATH="$testdir:$runtime_deps:$deps" "$py" -P - "$testdir" <<'PYTEST'
+import pathlib, runpy, sys
+import torch
+import sindre_ext
+
+target = pathlib.Path(sys.argv[1]).resolve()
+assert pathlib.Path(sindre_ext.__file__).resolve().is_relative_to(target), sindre_ext.__file__
+runpy.run_path("native_smoke.py", run_name="__main__")
+# Verify the process actually uses Jammy's system libstdc++, not a venv/CUDA copy.
+maps = pathlib.Path("/proc/self/maps").read_text().splitlines()
+libs = {pathlib.Path(line.split()[-1]).resolve() for line in maps
+        if "libstdc++.so" in line and line.split()[-1].startswith("/")}
+system_lib = pathlib.Path("/usr/lib/x86_64-linux-gnu/libstdc++.so.6").resolve(strict=True)
+assert libs == {system_lib}, f"Unexpected libstdc++: {libs}"
+print("System libstdc++:", system_lib, flush=True)
+PYTEST
+  then
     echo "::error::GPU $device smoke failed"
     gpu_failed=1
   fi
 done
+if [[ "$gpu_failed" == 0 ]]; then
+  # Bind successful native smoke tests to the exact audited candidate.
+  sha256sum "$wheel" > "$out/native-smoke.sha256"
+fi
 exit "$gpu_failed"

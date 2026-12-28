@@ -637,7 +637,16 @@ def main():
                        "torch": str(torch.__version__), "cuda": torch.version.cuda,
                        "abi": torch.compiled_with_cxx11_abi(), "soabi": sysconfig.get_config_var("SOABI"),
                        "arch": os.environ.get("TORCH_CUDA_ARCH_LIST"), "packages": packages,
-                       "build_env": {k: os.environ.get(k) for k in ("CC", "CXX", "CUDA_HOME", "CFLAGS", "CXXFLAGS", "LDFLAGS", "NVCC_FLAGS")},
+                       "build_env": {k: os.environ.get(k) for k in (
+                           "CC", "CXX", "CUDA_HOME", "CUDACXX", "CUDAHOSTCXX", "NVCC_CCBIN",
+                           "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "NVCC_FLAGS",
+                           "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "CMAKE_ARGS", "CMAKE_TOOLCHAIN_FILE",
+                           "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")},
+                       "host_toolchain": {
+                           key: subprocess.check_output([os.environ[key], "--version"], text=True)
+                           for key in ("CC", "CXX") if os.environ.get(key)
+                       } if sys.platform.startswith("linux") else {},
+                       "libc": platform.libc_ver(),
                        "nvcc": subprocess.check_output([str(Path(os.environ["CUDA_HOME"])/"bin/nvcc"), "--version"], text=True)}
         key = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
         cache = args.cache_dir.resolve() / key

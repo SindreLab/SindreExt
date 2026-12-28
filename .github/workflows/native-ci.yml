@@ -2,8 +2,8 @@
 name: Native CUDA wheel
 on:
   push:
-    branches: ["feat/unified-cuda-extensions", "feat/unified-release-storage"]
-    paths: [".github/workflows/native-ci.yml", "scripts/runner_build.sh", "scripts/build.py", "library/components.json", "sindre_ext/manifest.json", "tests/native_smoke.py", "scripts/audit_cuda_arch.py"]
+    branches: ["feat/unified-cuda-extensions", "feat/unified-release-storage", "fix/linux-glibcxx-ubuntu2204"]
+    paths: [".github/workflows/native-ci.yml", "scripts/runner_build.sh", "scripts/build.py", "library/components.json", "sindre_ext/manifest.json", "tests/native_smoke.py", "scripts/audit_cuda_arch.py", "scripts/audit_linux_abi.py", "tests/test_linux_abi.py"]
   workflow_dispatch:
     inputs:
       save_draft:
@@ -16,7 +16,15 @@ concurrency:
   group: sindre-ext-local-gpu
   cancel-in-progress: ${{ contains(github.event.head_commit.message, '[restart-native]') }}
 jobs:
+  abi-tests:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -p test_linux_abi.py -v
   native:
+    needs: abi-tests
     runs-on: [self-hosted, linux]
     timeout-minutes: 720
     env:
@@ -59,15 +67,18 @@ jobs:
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/build-report.json
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/pack-report.json
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/cuda-arch-report.json
+            /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/linux-abi-report.json
+            /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-smoke.sha256
+            /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-build.log
 
-      - name: Verify Linux wheel exists and architecture audit passed
+      - name: Verify exact Linux wheel passed ABI, architecture and GPU smoke
         id: candidate
-        if: always() && !cancelled() && (github.ref == 'refs/heads/feat/unified-release-storage' || inputs.save_draft == true)
+        if: success()
         shell: bash
         run: |
           root="/home/elos/project/sindre_ext/wheels/runner/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           python3 - "$root" <<'PY'
-          import json, os, sys
+          import hashlib, json, os, sys
           from pathlib import Path
           root = Path(sys.argv[1])
           pack = json.loads((root / "pack-report.json").read_text(encoding="utf-8"))
@@ -78,11 +89,20 @@ jobs:
           assert all(x["status"] in ("covered", "partial_binary_coverage") for x in audit.values())
           wheels = list(root.glob("sindre_ext-*.whl"))
           assert len(wheels) == 1 and wheels[0].name == pack["wheel"] and wheels[0].stat().st_size > 0
+          abi = json.loads((root / "linux-abi-report.json").read_text(encoding="utf-8"))
+          assert abi["status"] == "passed" and not abi["failures"] and abi["elf_objects_checked"] > 0
+          assert abi["limits"] == {"GLIBC": "2.35", "GLIBCXX": "3.4.30", "CXXABI": "1.3.13"}
+          digest = hashlib.sha256()
+          with wheels[0].open("rb") as stream:
+              for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                  digest.update(chunk)
+          assert abi["wheel"] == wheels[0].name and abi["sha256"] == digest.hexdigest()
+          assert (root / "native-smoke.sha256").read_text().split()[0] == digest.hexdigest()
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("ready=true", file=out)
           PY
       - uses: actions/upload-artifact@v4
-        if: always() && !cancelled() && steps.candidate.outputs.ready == 'true'
+        if: success() && steps.candidate.outputs.ready == 'true'
         with:
           name: linux-unified-candidate
           path: /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/sindre_ext-*.whl
@@ -91,7 +111,7 @@ jobs:
           retention-days: 1
 
   store_draft:
-    if: always() && !cancelled() && (github.ref == 'refs/heads/feat/unified-release-storage' || inputs.save_draft == true)
+    if: success() && (github.ref == 'refs/heads/feat/unified-release-storage' || (github.event_name == 'workflow_dispatch' && inputs.save_draft == true))
     needs: native
     runs-on: ubuntu-latest
     permissions:
@@ -104,7 +124,7 @@ jobs:
         with:
           name: linux-unified-candidate
           path: candidate
-      - name: Save Linux audited candidate without claiming GPU pass
+      - name: Save ABI and GPU validated Linux candidate
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/store_unified_draft.sh linux candidate
