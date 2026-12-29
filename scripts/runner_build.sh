@@ -19,7 +19,11 @@ if [[ "$native_mode" == stage ]]; then
 fi
 mkdir -p "$out"
 exec > >(tee -a "$out/native-build.log") 2>&1
-lock_file="$project/wheels/.native-build.lock"
+if [[ "$native_mode" == stage ]]; then
+  lock_file="$project/wheels/.native-build.lock.${GITHUB_RUN_ID:-manual}-${stage_name}"
+else
+  lock_file="$project/wheels/.native-build.lock"
+fi
 lock_owner="$lock_file.$(hostname).owner"
 exec 9>"$lock_file"
 if ! flock -w 120 9; then
