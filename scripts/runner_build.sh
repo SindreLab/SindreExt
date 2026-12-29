@@ -20,7 +20,7 @@ fi
 mkdir -p "$out"
 exec > >(tee -a "$out/native-build.log") 2>&1
 if [[ "$native_mode" == stage ]]; then
-  lock_file="$project/wheels/.native-build.lock.${GITHUB_RUN_ID:-manual}-${stage_name}"
+  lock_file="$project/wheels/.native-build.lock.${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-${stage_name}"
 else
   lock_file="$project/wheels/.native-build.lock"
 fi
