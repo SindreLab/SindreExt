@@ -722,8 +722,8 @@ def main():
                         time.sleep(0.5)
                 owner_tmp = folder / ".lock.owner.tmp"
                 owner_tmp.write_text(
-                    f"pid={os.getpid()}\\nhost={os.uname().nodename if hasattr(os, 'uname') else 'windows'}\\n"
-                    f"started={time.time()}\\n",
+                    f"pid={os.getpid()}\nhost={os.uname().nodename if hasattr(os, 'uname') else 'windows'}\n"
+                    f"started={time.time()}\n",
                     encoding="utf-8",
                 )
                 owner_tmp.replace(owner_path)
