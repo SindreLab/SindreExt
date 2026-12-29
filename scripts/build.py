@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 from packaging.tags import sys_tags
@@ -694,22 +695,45 @@ def main():
 
     @contextmanager
     def cache_lock(folder):
-        """Serialize writes for one component cache identity; never remove another holder's lock."""
+        """Serialize one component cache identity with bounded, diagnostic locking."""
         lock_path = folder / ".lock"
+        owner_path = folder / ".lock.owner"
         handle = lock_path.open("a+")
         fcntl = None
+        acquired = False
         try:
             try:
                 import fcntl as _fcntl
                 fcntl = _fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             except ImportError:
                 # Windows has atomic replace but no portable stdlib advisory flock.
-                pass
+                fcntl = None
+            if fcntl is not None:
+                deadline = time.monotonic() + 120.0
+                while True:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            detail = owner_path.read_text(encoding="utf-8", errors="replace") if owner_path.is_file() else "owner metadata unavailable"
+                            raise RuntimeError(f"cache lock timeout: {folder}; {detail}")
+                        time.sleep(0.5)
+                owner_tmp = folder / ".lock.owner.tmp"
+                owner_tmp.write_text(
+                    f"pid={os.getpid()}\\nhost={os.uname().nodename if hasattr(os, 'uname') else 'windows'}\\n"
+                    f"started={time.time()}\\n",
+                    encoding="utf-8",
+                )
+                owner_tmp.replace(owner_path)
             yield
         finally:
-            if fcntl is not None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None and acquired:
+                try:
+                    owner_path.unlink(missing_ok=True)
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             handle.close()
 
     def cached(name, builder, identity):
