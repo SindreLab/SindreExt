@@ -70,7 +70,8 @@ docker run --rm --gpus all --shm-size=4g \
   -e HOME=/tmp/sindre-home \
   -e SINDRE_PROJECT=/sindre-project \
   -e SINDRE_BUILD_PYTHON=/opt/sindre-python/bin/python3.12 \
-  -e SINDRE_BUILD_IMAGE="$image_id" \
+  # Stable recipe tag participates in wheel-cache identity; image IDs are ephemeral per build.\n  -e SINDRE_BUILD_IMAGE="$image" \
+  -e SINDRE_BUILD_IMAGE_ID="$image_id" \
   -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
   -e TORCH_CUDA_ARCH_LIST -e MAX_JOBS -e CMAKE_BUILD_PARALLEL_LEVEL \
   --entrypoint /bin/bash "$image_id" -c 'mkdir -p "$HOME"; exec bash scripts/runner_build.sh'
