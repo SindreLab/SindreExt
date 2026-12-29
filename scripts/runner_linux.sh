@@ -24,8 +24,18 @@ command -v docker >/dev/null && docker info >/dev/null 2>&1 || {
 }
 # stdin Dockerfile: no repository files or host credentials are included in the build context.
 recipe=scripts/linux-cuda.Dockerfile
+# Only change the registry, never the pinned NVIDIA image digest.
+registry="${SINDRE_CUDA_REGISTRY:-docker.io}"
+case "$registry" in
+  docker.io|docker.1ms.run) ;;
+  *) echo "::error::SINDRE_CUDA_REGISTRY must be docker.io or docker.1ms.run"; exit 2 ;;
+esac
+echo "CUDA image registry: $registry"
 image="sindre-ext-cuda128-jammy:$(sha256sum "$recipe" | cut -c1-16)"
-docker build --platform linux/amd64 -t "$image" - < "$recipe"
+docker build --platform linux/amd64 --build-arg "CUDA_REGISTRY=$registry" -t "$image" - < "$recipe" || {
+  echo "::error::CUDA image build failed using $registry; inspect the build log. To select the official registry, set SINDRE_CUDA_REGISTRY=docker.io."
+  exit 1
+}
 image_id="$(docker image inspect --format '{{.Id}}' "$image")"
 echo "Build image $image ($image_id)"
 

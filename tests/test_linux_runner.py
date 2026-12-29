@@ -37,7 +37,7 @@ class ContainerRunnerTest(unittest.TestCase):
         mock.chmod(0o755)
         self.env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}",
                     "SINDRE_PROJECT": str(self.project), "SINDRE_LINUX_MODE": "container",
-                    "MOCK_LOG": str(self.log)}
+                    "MOCK_LOG": str(self.log), "SINDRE_CUDA_REGISTRY": "docker.1ms.run"}
 
     def run_dispatcher(self, **overrides):
         result = subprocess.run(["bash", "scripts/runner_linux.sh"], cwd=ROOT,
@@ -51,6 +51,7 @@ class ContainerRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual([c[0] for c in calls], ["info", "build", "image", "run", "run"])
         self.assertIn("linux/amd64", calls[1])
+        self.assertIn("CUDA_REGISTRY=docker.1ms.run", calls[1])
         self.assertIn("nvidia-smi", calls[3])
         run = calls[4]
         self.assertIn("--gpus", run)
@@ -63,6 +64,16 @@ class ContainerRunnerTest(unittest.TestCase):
         ])
         self.assertIn("SINDRE_BUILD_PYTHON=/opt/sindre-python/bin/python3.12", run)
         self.assertIn("SINDRE_BUILD_IMAGE=sha256:mockimage", run)
+
+    def test_official_registry_override(self):
+        result, calls = self.run_dispatcher(SINDRE_CUDA_REGISTRY="docker.io")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CUDA_REGISTRY=docker.io", calls[1])
+
+    def test_reject_unapproved_registry(self):
+        result, calls = self.run_dispatcher(SINDRE_CUDA_REGISTRY="unexpected.example")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual([c[0] for c in calls], ["info"])
 
     def test_daemon_unavailable_fails_before_build(self):
         result, calls = self.run_dispatcher(MOCK_NO_DAEMON="1")

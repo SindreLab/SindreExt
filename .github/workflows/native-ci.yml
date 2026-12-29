@@ -32,6 +32,9 @@ jobs:
     timeout-minutes: 720
     env:
       SINDRE_PROJECT: /home/elos/project/sindre_ext
+      # 毫秒镜像 https://1ms.run/ ; 不修改宿主机 Docker daemon 配置。
+      # 仓库 Actions variable 可覆盖为 docker.io，仍校验相同 NVIDIA digest。
+      SINDRE_CUDA_REGISTRY: ${{ vars.SINDRE_CUDA_REGISTRY || 'docker.1ms.run' }}
       TORCH_CUDA_ARCH_LIST: "8.6;8.9;12.0+PTX"
       MAX_JOBS: "8"
       CMAKE_BUILD_PARALLEL_LEVEL: "8"

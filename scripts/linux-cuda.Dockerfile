@@ -1,5 +1,7 @@
 # Fixed amd64 Ubuntu 22.04 / CUDA 12.8.1 userland; never use the host sysroot.
-FROM nvidia/cuda:12.8.1-devel-ubuntu22.04@sha256:6617a625f4090c76c545a0e7d63f2e441718ef9af7f4efe7dd1242a29e289fd7
+# Registry may change; the original NVIDIA image tag and digest cannot.
+ARG CUDA_REGISTRY=docker.io
+FROM ${CUDA_REGISTRY}/nvidia/cuda:12.8.1-devel-ubuntu22.04@sha256:6617a625f4090c76c545a0e7d63f2e441718ef9af7f4efe7dd1242a29e289fd7
 
 # Python 3.12 is not the distribution's default on Jammy. Build CPython in
 # Jammy from the verified source release rather than copying a newer host Python.
