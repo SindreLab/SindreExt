@@ -3,7 +3,20 @@
 set -euo pipefail
 project="${SINDRE_PROJECT:-/home/elos/project/sindre_ext}"
 test -d "$project" || { echo "::error::指定项目目录不存在"; exit 1; }
-out="$project/wheels/runner/${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}"
+native_mode="${SINDRE_NATIVE_MODE:-full}"
+case "$native_mode" in
+  full|stage|assemble) ;;
+  *) echo "::error::SINDRE_NATIVE_MODE must be full, stage, or assemble"; exit 2 ;;
+esac
+stage_name="${SINDRE_STAGE_NAME:-}"
+if [[ "$native_mode" == stage ]]; then
+  [[ "$stage_name" =~ ^[a-z0-9-]+$ ]] || { echo "::error::Invalid SINDRE_STAGE_NAME"; exit 2; }
+fi
+run_root="$project/wheels/runner/${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}"
+out="$run_root"
+if [[ "$native_mode" == stage ]]; then
+  out="$run_root/stage-$stage_name"
+fi
 mkdir -p "$out"
 exec > >(tee -a "$out/native-build.log") 2>&1
 exec 9>"$project/wheels/.native-build.lock"
@@ -83,7 +96,27 @@ mkdir -p "$deps"
 export PYTHONPATH="$deps"
 export PATH="$compiler_bin:$deps/bin:$PATH"
 "$py" -c 'import torch; assert torch.__version__.split("+")[0]=="2.7.1" and torch.version.cuda=="12.8" and torch.cuda.is_available()'
-"$py" scripts/build.py --output "$out" --cache-dir "$project/wheels/.build-cache"
+scratch="$project/wheels/.scratch/${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-${native_mode}-${stage_name:-full}"
+mkdir -p "$scratch"
+if [[ "$native_mode" == stage ]]; then
+  read -r -a component_names <<< "${SINDRE_COMPONENTS:-}"
+  [[ "${#component_names[@]}" -gt 0 ]] || { echo "::error::SINDRE_COMPONENTS is required in stage mode"; exit 2; }
+  component_args=()
+  for component in "${component_names[@]}"; do
+    [[ "$component" =~ ^[a-z0-9_]+$ ]] || { echo "::error::Invalid component name: $component"; exit 2; }
+    component_args+=(--component "$component")
+  done
+  "$py" scripts/build.py "${component_args[@]}" --retain-stage --output "$out" --scratch-dir "$scratch" --cache-dir "$project/wheels/.build-cache"
+  [[ -f "$out/stage/manifest.json" ]] || { echo "::error::Stage manifest was not produced"; exit 1; }
+  echo "Retained verified stage: $out/stage"
+  exit 0
+elif [[ "$native_mode" == assemble ]]; then
+  assemble_from="${SINDRE_ASSEMBLE_FROM:-}"
+  [[ -d "$assemble_from" ]] || { echo "::error::SINDRE_ASSEMBLE_FROM directory is required"; exit 2; }
+  "$py" scripts/build.py --assemble-from "$assemble_from" --output "$out" --scratch-dir "$scratch"
+else
+  "$py" scripts/build.py --output "$out" --cache-dir "$project/wheels/.build-cache"
+fi
 # Reject newer libstdc++ symbol requirements before installing or publishing the wheel.
 command -v readelf >/dev/null || { echo "::error::readelf is required for Linux ABI auditing"; exit 1; }
 shopt -s nullglob
