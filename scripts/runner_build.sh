@@ -37,7 +37,7 @@ if ! flock -w 120 9; then
   fi
   exit 1
 fi
-printf 'pid=%s\\nhost=%s\\nstarted=%s\\nmode=%s\\n' "$" "$(hostname)" "$(date -Is)" "$native_mode" > "$lock_owner"
+printf 'pid=%s\nhost=%s\nstarted=%s\nmode=%s\n' "$$" "$(hostname)" "$(date -Is)" "$native_mode" > "$lock_owner"
 trap 'rm -f "$lock_owner"; flock -u 9' EXIT
 # Ubuntu 22.04 is the minimum supported Linux runtime and build sysroot.
 # Do not silently build against a newer glibc even with GCC 12.
