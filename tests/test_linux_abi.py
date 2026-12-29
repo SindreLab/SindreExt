@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -40,7 +41,8 @@ Version needs section '.gnu.version_r' contains 1 entry:
             with self.assertRaisesRegex(RuntimeError, "no ELF"):
                 abi.audit_wheel(wheel, "readelf")
 
-    @unittest.skipUnless(shutil.which("gcc") and shutil.which("readelf"), "requires GNU tools")
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc") and shutil.which("readelf"),
+                         "requires GNU tools on Linux")
     def test_real_elf_and_hash(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
