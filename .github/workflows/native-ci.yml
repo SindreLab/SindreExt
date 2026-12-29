@@ -147,7 +147,7 @@ jobs:
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/pack-report.json
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/cuda-arch-report.json
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/linux-abi-report.json
-            /home/elos/project/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-smoke.sha256
+            /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-smoke.sha256
             /home/elos/project/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-build.log
       - name: Verify exact Linux wheel passed ABI, architecture and GPU smoke
         id: candidate
