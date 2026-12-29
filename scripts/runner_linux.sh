@@ -22,7 +22,7 @@ workspace="$(pwd -P)"
 command -v docker >/dev/null && docker info >/dev/null 2>&1 || {
   echo "::error::Docker is unavailable to the runner. Ubuntu 22.04 container builds require existing Docker and NVIDIA Container Toolkit access."; exit 1;
 }
-# stdin Dockerfile: no repository files or host credentials are included in the build context.
+# Only the two public build recipe files enter the Docker context.
 recipe=scripts/linux-cuda.Dockerfile
 # Only change the registry, never the pinned NVIDIA image digest.
 registry="${SINDRE_CUDA_REGISTRY:-docker.io}"
@@ -31,9 +31,23 @@ case "$registry" in
   *) echo "::error::SINDRE_CUDA_REGISTRY must be docker.io or docker.1ms.run"; exit 2 ;;
 esac
 echo "CUDA image registry: $registry"
-image="sindre-ext-cuda128-jammy:$(sha256sum "$recipe" | cut -c1-16)"
-docker build --platform linux/amd64 --build-arg "CUDA_REGISTRY=$registry" -t "$image" - < "$recipe" || {
-  echo "::error::CUDA image build failed using $registry; inspect the build log. To select the official registry, set SINDRE_CUDA_REGISTRY=docker.io."
+python_mirror="${SINDRE_PYTHON_MIRROR:-official}"
+case "$python_mirror" in
+  official) python_index=https://pypi.org/simple ;;
+  aliyun) python_index=https://mirrors.aliyun.com/pypi/simple ;;
+  *) echo "::error::SINDRE_PYTHON_MIRROR must be official or aliyun"; exit 2 ;;
+esac
+echo "Python wheel mirror: $python_mirror"
+context="$(mktemp -d)"
+trap 'rm -rf "$context"' EXIT
+cp "$recipe" "$context/Dockerfile"
+cp scripts/fetch_cuda_wheels.py "$context/fetch_cuda_wheels.py"
+recipe_hash="$(cd "$context" && sha256sum Dockerfile fetch_cuda_wheels.py | sha256sum | cut -c1-16)"
+image="sindre-ext-cuda128-jammy:$recipe_hash-$python_mirror"
+DOCKER_BUILDKIT=1 docker build --platform linux/amd64 \
+  --build-arg "CUDA_REGISTRY=$registry" --build-arg "PYTHON_MIRROR=$python_mirror" \
+  --build-arg "PYTHON_INDEX_URL=$python_index" -t "$image" "$context" || {
+  echo "::error::CUDA image build failed using $registry; inspect the build log. To use the original download sources, set SINDRE_CUDA_REGISTRY=docker.io and SINDRE_PYTHON_MIRROR=official."
   exit 1
 }
 image_id="$(docker image inspect --format '{{.Id}}' "$image")"

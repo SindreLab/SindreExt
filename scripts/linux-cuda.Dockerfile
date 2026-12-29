@@ -26,11 +26,18 @@ RUN set -eux; \
     ln -s python3.12 /opt/sindre-python/bin/python
 
 # Only the pinned platform dependencies are shared with the wheel's clean test venv.
+ARG PYTHON_MIRROR=official
+ARG PYTHON_INDEX_URL=https://pypi.org/simple
+ENV PIP_INDEX_URL=${PYTHON_INDEX_URL}
 ENV PATH="/opt/sindre-python/bin:/usr/local/cuda/bin:${PATH}"
-RUN python -m pip install --no-cache-dir \
-      --index-url https://download.pytorch.org/whl/cu128 \
-      'torch==2.7.1+cu128' 'torchvision==0.22.1+cu128' \
-    && python -m pip install --no-cache-dir numpy trimesh packaging \
-    && python -c 'import torch; assert torch.__version__ == "2.7.1+cu128" and torch.version.cuda == "12.8"' \
+# A failed/canceled Docker layer must not discard multi-GB completed downloads.
+# Named BuildKit cache mounts persist outside the resulting image.
+COPY fetch_cuda_wheels.py /tmp/fetch_cuda_wheels.py
+RUN --mount=type=cache,id=sindreext-cu128-cp312-amd64-wheels,target=/var/cache/sindre-wheels,sharing=locked \
+    --mount=type=cache,id=sindreext-cu128-cp312-pip,target=/root/.cache/pip,sharing=locked \
+    python /tmp/fetch_cuda_wheels.py --cache /var/cache/sindre-wheels --mirror "$PYTHON_MIRROR" \
+    && python -m pip check \
+    && python -c 'import torch, torchvision; assert torch.__version__ == "2.7.1+cu128" and torch.version.cuda == "12.8" and torchvision.__version__ == "0.22.1+cu128"' \
+    && rm /tmp/fetch_cuda_wheels.py \
     && mkdir -p /sindre-project/wheels /workspace/sindre_ext
 WORKDIR /workspace/sindre_ext
