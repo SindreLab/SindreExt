@@ -19,8 +19,26 @@ if [[ "$native_mode" == stage ]]; then
 fi
 mkdir -p "$out"
 exec > >(tee -a "$out/native-build.log") 2>&1
-exec 9>"$project/wheels/.native-build.lock"
-flock -w 120 9 || { echo "::error::已有原生构建正在运行"; exit 1; }
+lock_file="$project/wheels/.native-build.lock"
+lock_owner="$lock_file.$(hostname).owner"
+exec 9>"$lock_file"
+if ! flock -w 120 9; then
+  echo "::error::已有原生构建正在运行；不会删除或抢占锁"
+  if [[ -f "$lock_owner" ]]; then
+    cat "$lock_owner"
+    owner_pid="$(sed -n 's/^pid=//p' "$lock_owner" | head -n 1)"
+    if [[ -n "$owner_pid" ]] && kill -0 "$owner_pid" 2>/dev/null; then
+      echo "::error::本机锁持有进程仍存在: pid=$owner_pid"
+    else
+      echo "::warning::锁所有者记录已过期或位于其他 runner；需人工核验后再清理"
+    fi
+  else
+    echo "::warning::未找到本机锁所有者记录；可能由其他 runner 持有"
+  fi
+  exit 1
+fi
+printf 'pid=%s\\nhost=%s\\nstarted=%s\\nmode=%s\\n' "$" "$(hostname)" "$(date -Is)" "$native_mode" > "$lock_owner"
+trap 'rm -f "$lock_owner"; flock -u 9' EXIT
 # Ubuntu 22.04 is the minimum supported Linux runtime and build sysroot.
 # Do not silently build against a newer glibc even with GCC 12.
 source /etc/os-release
