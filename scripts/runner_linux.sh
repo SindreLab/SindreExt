@@ -72,6 +72,7 @@ docker run --rm --gpus all --shm-size=4g \
   -e SINDRE_BUILD_PYTHON=/opt/sindre-python/bin/python3.12 \
   -e SINDRE_BUILD_IMAGE="$image" \
   -e SINDRE_BUILD_IMAGE_ID="$image_id" \
+  -e SINDRE_NATIVE_MODE -e SINDRE_STAGE_NAME -e SINDRE_COMPONENTS -e SINDRE_ASSEMBLE_FROM \
   -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
   -e TORCH_CUDA_ARCH_LIST -e MAX_JOBS -e CMAKE_BUILD_PARALLEL_LEVEL \
   --entrypoint /bin/bash "$image_id" -c 'mkdir -p "$HOME"; exec bash scripts/runner_build.sh'
