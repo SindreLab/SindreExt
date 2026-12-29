@@ -65,7 +65,10 @@ class ContainerRunnerTest(unittest.TestCase):
             f"type=bind,source={self.project}/wheels,target=/sindre-project/wheels",
         ])
         self.assertIn("SINDRE_BUILD_PYTHON=/opt/sindre-python/bin/python3.12", run)
-        self.assertIn("SINDRE_BUILD_IMAGE=sha256:mockimage", run)
+        image_args = [arg for arg in run if arg.startswith("SINDRE_BUILD_IMAGE=")]
+        self.assertEqual(len(image_args), 1)
+        self.assertRegex(image_args[0], r"^SINDRE_BUILD_IMAGE=sindre-ext-cuda128-jammy:[0-9a-f]+-aliyun$")
+        self.assertNotIn("SINDRE_BUILD_IMAGE=sha256:", run)
 
     def test_official_registry_override(self):
         result, calls = self.run_dispatcher(SINDRE_CUDA_REGISTRY="docker.io")
