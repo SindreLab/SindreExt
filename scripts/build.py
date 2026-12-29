@@ -1,5 +1,6 @@
 """从上游源码逐项构建，全部通过后只发布一个统一 wheel。"""
 import argparse
+from contextlib import contextmanager
 from email.parser import Parser
 import json
 import os
@@ -691,6 +692,26 @@ def main():
             identity["dependencies"] = [component_identity(dependencies[name]) for name in component["requires"]]
         return identity
 
+    @contextmanager
+    def cache_lock(folder):
+        """Serialize writes for one component cache identity; never remove another holder's lock."""
+        lock_path = folder / ".lock"
+        handle = lock_path.open("a+")
+        fcntl = None
+        try:
+            try:
+                import fcntl as _fcntl
+                fcntl = _fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                # Windows has atomic replace but no portable stdlib advisory flock.
+                pass
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
     def cached(name, builder, identity):
         """按 ABI 环境与组件源码/适配版本缓存，并校验 wheel SHA256。"""
         if cache is None:
@@ -705,22 +726,25 @@ def main():
         identity_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         folder = cache / name / identity_key
         folder.mkdir(parents=True, exist_ok=True)
-        candidates = list(folder.glob("*.whl"))
-        checksum = folder / "sha256.txt"
-        if len(candidates) == 1 and checksum.is_file() and sha(candidates[0]) == checksum.read_text().strip():
-            print("Reusing verified wheel cache:", name, candidates[0], flush=True)
-            return candidates[0]
-        wheel = builder()
-        for path in candidates:
-            path.unlink()
-        dest = folder / wheel.name
-        tmp = folder / (wheel.name + ".tmp")
-        shutil.copy2(wheel, tmp)
-        tmp.replace(dest)
-        checksum_tmp = folder / (checksum.name + ".tmp")
-        checksum_tmp.write_text(sha(dest), encoding="utf-8")
-        checksum_tmp.replace(checksum)
-        return dest
+        with cache_lock(folder):
+            candidates = list(folder.glob("*.whl"))
+            checksum = folder / "sha256.txt"
+            if len(candidates) == 1 and checksum.is_file() and sha(candidates[0]) == checksum.read_text().strip():
+                print("Reusing verified wheel cache:", name, candidates[0], flush=True)
+                return candidates[0]
+            wheel = builder()
+            for path in candidates:
+                path.unlink()
+            dest = folder / wheel.name
+            tmp = folder / (wheel.name + ".tmp")
+            tmp.unlink(missing_ok=True)
+            shutil.copy2(wheel, tmp)
+            tmp.replace(dest)
+            checksum_tmp = folder / (checksum.name + ".tmp")
+            checksum_tmp.unlink(missing_ok=True)
+            checksum_tmp.write_text(sha(dest), encoding="utf-8")
+            checksum_tmp.replace(checksum)
+            return dest
 
     scratch_root = args.scratch_dir.resolve() if args.scratch_dir else output
     scratch_root.mkdir(parents=True, exist_ok=True)
