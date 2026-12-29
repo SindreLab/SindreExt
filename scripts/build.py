@@ -717,7 +717,9 @@ def main():
         tmp = folder / (wheel.name + ".tmp")
         shutil.copy2(wheel, tmp)
         tmp.replace(dest)
-        checksum.write_text(sha(dest), encoding="utf-8")
+        checksum_tmp = folder / (checksum.name + ".tmp")
+        checksum_tmp.write_text(sha(dest), encoding="utf-8")
+        checksum_tmp.replace(checksum)
         return dest
 
     scratch_root = args.scratch_dir.resolve() if args.scratch_dir else output
