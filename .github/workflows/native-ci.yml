@@ -26,14 +26,45 @@ jobs:
           bash -n scripts/runner_linux.sh
           bash -n scripts/runner_build.sh
           python3 -m unittest discover -s tests -p 'test_linux_*.py' -v
-  native:
+  compile:
     needs: abi-tests
     runs-on: [self-hosted, linux]
-    timeout-minutes: 720
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - group: core
+            components: "pointops pointops2 pointgroup_ops diso"
+            submodule: "library/diso"
+          - group: point-cloud
+            components: "pytorch3d pointnet2_ops simple_knn vox2seq"
+            submodule: "library/pytorch3d"
+          - group: graph
+            components: "pyg_lib torch_scatter torch_sparse torch_cluster torch_spline_conv"
+            submodule: ""
+          - group: render
+            components: "diff_gaussian_rasterization custom_rasterizer nvdiffrec"
+            submodule: ""
+          - group: sparse
+            components: "cumm spconv"
+            submodule: ""
+          - group: geometry
+            components: "nvdiffrast cumesh flex_gemm o_voxel"
+            submodule: ""
+          - group: acceleration
+            components: "xformers bitsandbytes"
+            submodule: ""
+          - group: attention
+            components: "flash_attn"
+            submodule: "library/flash-attention"
     env:
+      SINDRE_NATIVE_MODE: stage
+      SINDRE_STAGE_NAME: ${{ matrix.group }}
+      SINDRE_COMPONENTS: ${{ matrix.components }}
+      SELECTED_SUBMODULE: ${{ matrix.submodule }}
       SINDRE_PROJECT: /home/elos/project/sindre_ext
-      # 毫秒镜像 https://1ms.run/ ; 不修改宿主机 Docker daemon 配置。
-      # 仓库 Actions variable 可覆盖为 docker.io，仍校验相同 NVIDIA digest。
       SINDRE_CUDA_REGISTRY: ${{ vars.SINDRE_CUDA_REGISTRY || 'docker.1ms.run' }}
       SINDRE_PYTHON_MIRROR: ${{ vars.SINDRE_PYTHON_MIRROR || 'aliyun' }}
       TORCH_CUDA_ARCH_LIST: "8.6;8.9;12.0+PTX"
@@ -49,29 +80,62 @@ jobs:
         run: |
           cat /etc/os-release
           getconf GNU_LIBC_VERSION
-          if command -v docker >/dev/null; then
-            docker version || echo "::warning::Docker daemon unavailable to runner"
-          fi
-      - name: Initialize retained native submodules
+          docker version || echo "::warning::Docker daemon unavailable to runner"
+      - name: Initialize selected native submodules
         timeout-minutes: 20
+        shell: bash
         run: |
-          # 仅清理 Actions 独立 checkout，不触碰 SINDRE_PROJECT 或 AI venv。
-          # 自托管 runner 会保留旧子模块工作树；退役组件和 ROCm CK 不参与 CUDA 构建。
-          git submodule deinit -f -- library/CLIP library/MONAI
-          git submodule update --init --force --recursive library/pytorch3d library/diso
-          git submodule update --init --force library/flash-attention
-          git -C library/flash-attention submodule deinit -f -- csrc/composable_kernel
-          git -C library/flash-attention submodule update --init --force csrc/cutlass
-          git submodule foreach --recursive 'git clean -ffdx'
-          git submodule status --recursive
-          dirty="$(git status --porcelain --untracked-files=no --ignore-submodules=none)"
-          if [[ -n "$dirty" ]]; then
-            printf '%s\n' "$dirty"
-            git submodule foreach --recursive 'git status --short --untracked-files=no'
-            echo "::error::Actions checkout contains tracked changes after initialization"
-            exit 1
+          if [[ -n "${SELECTED_SUBMODULE:-}" ]]; then
+            git submodule update --init --force --recursive "$SELECTED_SUBMODULE"
+            if [[ "$SELECTED_SUBMODULE" == "library/flash-attention" ]]; then
+              git -C library/flash-attention submodule deinit -f -- csrc/composable_kernel || true
+              git -C library/flash-attention submodule update --init --force csrc/cutlass
+            fi
           fi
-      - name: Build and validate in Ubuntu 22.04 userland
+          git submodule foreach --recursive 'git clean -ffdx'
+          dirty="$(git status --porcelain --untracked-files=no --ignore-submodules=none)"
+          [[ -z "$dirty" ]] || { printf '%s\\n' "$dirty"; exit 1; }
+      - name: Build verified stage
+        shell: bash
+        run: bash scripts/runner_linux.sh
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: linux-stage-${{ matrix.group }}
+          path: /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/stage-${{ matrix.group }}/stage/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  assemble:
+    needs: compile
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 120
+    env:
+      SINDRE_NATIVE_MODE: assemble
+      SINDRE_ASSEMBLE_FROM: /workspace/sindre_ext/stages
+      SINDRE_PROJECT: /home/elos/project/sindre_ext
+      SINDRE_CUDA_REGISTRY: ${{ vars.SINDRE_CUDA_REGISTRY || 'docker.1ms.run' }}
+      SINDRE_PYTHON_MIRROR: ${{ vars.SINDRE_PYTHON_MIRROR || 'aliyun' }}
+      TORCH_CUDA_ARCH_LIST: "8.6;8.9;12.0+PTX"
+      MAX_JOBS: "8"
+      CMAKE_BUILD_PARALLEL_LEVEL: "8"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Report host and container capability
+        shell: bash
+        run: |
+          cat /etc/os-release
+          getconf GNU_LIBC_VERSION
+          docker version || echo "::warning::Docker daemon unavailable to runner"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-stage-*
+          path: stages
+      - name: Assemble and run final ABI/architecture/GPU gate
         shell: bash
         run: bash scripts/runner_linux.sh
       - uses: actions/upload-artifact@v4
@@ -83,9 +147,8 @@ jobs:
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/pack-report.json
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/cuda-arch-report.json
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/linux-abi-report.json
-            /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-smoke.sha256
-            /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-build.log
-
+            /home/elos/project/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-smoke.sha256
+            /home/elos/project/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-build.log
       - name: Verify exact Linux wheel passed ABI, architecture and GPU smoke
         id: candidate
         if: success()
@@ -127,7 +190,7 @@ jobs:
 
   store_draft:
     if: success() && (github.ref == 'refs/heads/feat/unified-release-storage' || (github.event_name == 'workflow_dispatch' && inputs.save_draft == true))
-    needs: native
+    needs: assemble
     runs-on: ubuntu-latest
     permissions:
       contents: write
