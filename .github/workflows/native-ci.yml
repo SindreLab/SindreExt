@@ -25,7 +25,9 @@ env:
   # independent machines. In either mode the final audited wheel is uploaded.
   SINDRE_STAGE_TRANSFER: ${{ vars.SINDRE_STAGE_TRANSFER || 'shared' }}
   ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS: "1800000"
-  ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY: "2"
+  # The runner took 5–7 minutes per 8 MiB block. Two streams only uploaded
+  # 152 MiB in an hour. Allow 16 blocks in flight for the unified wheel.
+  ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY: "16"
 jobs:
   abi-tests:
     runs-on: ubuntu-22.04
