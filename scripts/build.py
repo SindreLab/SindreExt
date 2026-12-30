@@ -388,9 +388,10 @@ def unpack_wheel(wheel, target, component=None):
                 "files": sorted(files)}
 
 
-def adapt_bundled_windows_versions(target, records):
+def adapt_bundled_versions(target, records):
     """使用实际上游 wheel 版本，避免依赖不存在的独立 dist-info。"""
-    if sys.platform != "win32" or "nvdiffrast" not in records:
+    # unpack_wheel relocates the upstream dist-info on every platform.
+    if "nvdiffrast" not in records:
         return
     record = records["nvdiffrast"]
     if canonicalize_name(record["distribution"]) != "nvdiffrast":
@@ -451,7 +452,7 @@ def pack_all(core, built, target, output, scratch):
         module = component["module"].split(".")[0]
         if not any(p == module or p.startswith(module + ".") for p in records[component["name"]]["roots"]):
             raise RuntimeError(f"缺少预期导入模块: {component['name']} -> {module}")
-    adapt_bundled_windows_versions(target, records)
+    adapt_bundled_versions(target, records)
     if sys.platform == "win32" and "flex_gemm" in records:
         adapt_windows_flex_gemm(target)
     # simple_knn 上游只有 namespace 包；将统一 wheel 中的包变为普通包，

@@ -59,24 +59,29 @@ class PackTest(unittest.TestCase):
                 record = list(csv.reader(io.StringIO(z.read("sindre_ext-2.0.0.dist-info/RECORD").decode())))
                 self.assertEqual({r[0] for r in record}, set(z.namelist()))
 
-    def test_windows_nvdiffrast_uses_bundled_wheel_version(self):
+    def test_nvdiffrast_uses_bundled_wheel_version(self):
         pinned_lookup = (
             "from importlib.metadata import version\n\n"
             "__version__ = version(__package__ or 'nvdiffrast')\n"
         )
+        changed = pinned_lookup.replace("'nvdiffrast'", "'other'")
         for platform, init in (("win32", pinned_lookup), ("linux", pinned_lookup),
-                               ("win32", pinned_lookup.replace("'nvdiffrast'", "'other'"))):
+                               ("win32", changed), ("linux", changed)):
             with self.subTest(platform=platform, changed_source=init != pinned_lookup):
                 with tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     core = self.make_wheel(root, "sindre_ext", "2.0.0", {"sindre_ext/__init__.py": ""})
                     ext = self.make_wheel(root, "nvdiffrast", "0.4.0+test",
                                           {"nvdiffrast/__init__.py": init})
+                    consumer = self.make_wheel(root, "o_voxel", "1.0",
+                                               {"o_voxel/__init__.py": "import nvdiffrast\n"},
+                                               ["nvdiffrast>=0.4.0"])
                     output = root / "output"
                     output.mkdir()
                     with patch("scripts.build.sys", SimpleNamespace(platform=platform, executable=sys.executable)):
-                        args = (core, [({"name": "nvdiffrast", "module": "nvdiffrast"}, ext)],
-                                root / "package", output, root)
+                        built = [({"name": "nvdiffrast", "module": "nvdiffrast"}, ext),
+                                 ({"name": "o_voxel", "module": "o_voxel"}, consumer)]
+                        args = (core, built, root / "package", output, root)
                         if init != pinned_lookup:
                             with self.assertRaisesRegex(RuntimeError, "version source changed"):
                                 pack_all(*args)
@@ -89,12 +94,13 @@ class PackTest(unittest.TestCase):
                         self.assertEqual(Parser().parsestr(original)["Version"], "0.4.0+test")
                         self.assertEqual([p for p in z.namelist() if p.endswith(".dist-info/METADATA")],
                                          ["sindre_ext-2.0.0.dist-info/METADATA"])
-                        if platform == "linux":
-                            self.assertEqual(z.read("nvdiffrast/__init__.py").decode(), pinned_lookup)
-                            continue
+                        record = json.loads(z.read("sindre_ext/_bundled.json"))["nvdiffrast"]
+                        self.assertEqual(record["version"], "0.4.0+test")
+                    # No site-packages or external nvdiffrast metadata may mask a broken import.
                     subprocess.run(
-                        [sys.executable, "-I", "-c",
-                         "import sys; sys.path.insert(0, sys.argv[1]); import nvdiffrast; "
+                        [sys.executable, "-I", "-S", "-c",
+                         "import sys; sys.path.insert(0, sys.argv[1]); import o_voxel, nvdiffrast; "
+                         "assert o_voxel.nvdiffrast is nvdiffrast; "
                          "assert nvdiffrast.__version__ == '0.4.0+test'", str(wheel)],
                         check=True,
                     )

@@ -1,5 +1,8 @@
 """在独立 GPU 环境验收统一 wheel，不借用源码树或外部扩展。"""
 import importlib
+import json
+from pathlib import Path
+
 import torch
 import sindre_ext
 
@@ -389,7 +392,11 @@ def main():
             print(f"IMPORT FAIL {name}: {exc!r}", flush=True)
     if failures:
         raise RuntimeError(f"统一 wheel 导入失败: {failures}")
-    from sindre_ext import diso
+    from sindre_ext import diso, nvdiffrast
+    records = json.loads(Path(sindre_ext.__file__).with_name("_bundled.json").read_text(encoding="utf-8"))
+    if nvdiffrast.__version__ != records["nvdiffrast"]["version"]:
+        raise RuntimeError("Bundled nvdiffrast version differs from its upstream wheel")
+    print("Bundled nvdiffrast version:", nvdiffrast.__version__, flush=True)
     from simple_knn import _C as simple_knn_native
     import custom_rasterizer_kernel
     assert simple_knn_native.__file__.endswith((".so", ".pyd"))
