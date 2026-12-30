@@ -3,7 +3,7 @@ name: Native CUDA wheel
 on:
   push:
     branches: ["feat/unified-cuda-extensions", "feat/unified-release-storage", "fix/linux-glibcxx-ubuntu2204"]
-    paths: [".github/workflows/native-ci.yml", "scripts/runner_build.sh", "scripts/runner_linux.sh", "scripts/linux-cuda.Dockerfile", "scripts/fetch_cuda_wheels.py", "scripts/build.py", "library/components.json", "sindre_ext/manifest.json", "tests/native_smoke.py", "scripts/audit_cuda_arch.py", "scripts/audit_linux_abi.py", "tests/test_linux_abi.py", "tests/test_linux_runner.py", "tests/test_linux_wheel_download.py"]
+    paths: [".github/workflows/native-ci.yml", "scripts/runner_build.sh", "scripts/runner_linux.sh", "scripts/collect_linux_stages.sh", "tests/test_linux_stages.py", "scripts/linux-cuda.Dockerfile", "scripts/fetch_cuda_wheels.py", "scripts/build.py", "library/components.json", "sindre_ext/manifest.json", "tests/native_smoke.py", "scripts/audit_cuda_arch.py", "scripts/audit_linux_abi.py", "tests/test_linux_abi.py", "tests/test_linux_runner.py", "tests/test_linux_wheel_download.py"]
   workflow_dispatch:
     inputs:
       save_draft:
@@ -15,6 +15,12 @@ permissions:
 concurrency:
   group: sindre-ext-local-gpu
   cancel-in-progress: ${{ contains(github.event.head_commit.message, '[restart-native]') }}
+env:
+  # These Linux runners share the project wheel volume. Select artifact for
+  # independent machines. In either mode the final audited wheel is uploaded.
+  SINDRE_STAGE_TRANSFER: ${{ vars.SINDRE_STAGE_TRANSFER || 'shared' }}
+  ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS: "1800000"
+  ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY: "2"
 jobs:
   abi-tests:
     runs-on: ubuntu-22.04
@@ -23,6 +29,8 @@ jobs:
         with:
           persist-credentials: false
       - run: |
+          [[ "$SINDRE_STAGE_TRANSFER" == shared || "$SINDRE_STAGE_TRANSFER" == artifact ]]
+          bash -n scripts/collect_linux_stages.sh
           bash -n scripts/runner_linux.sh
           bash -n scripts/runner_build.sh
           python3 -m unittest discover -s tests -p 'test_linux_*.py' -v
@@ -98,23 +106,20 @@ jobs:
       - name: Build verified stage
         shell: bash
         run: bash scripts/runner_linux.sh
-      - name: Save local resumable stage handoff
-        if: success()
+      - name: Record successful handoff on the shared wheel volume
         shell: bash
         run: |
           set -euo pipefail
-          source_stage="/home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/stage-${{ matrix.group }}/stage"
-          handoff="/home/elos/project/sindre_ext/wheels/handoff/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.group }}"
-          test -f "$source_stage/manifest.json"
-          mkdir -p "$handoff"
-          cp -a "$source_stage/." "$handoff/"
-          test -f "$handoff/manifest.json"
+          cd "$SINDRE_PROJECT/wheels/runner/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/stage-$SINDRE_STAGE_NAME/stage"
+          test -s manifest.json
+          sha256sum manifest.json > ../stage.sha256.tmp
+          mv ../stage.sha256.tmp ../stage.sha256
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: env.SINDRE_STAGE_TRANSFER == 'artifact'
         with:
           name: linux-stage-${{ matrix.group }}
           path: /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/stage-${{ matrix.group }}/stage/
-          continue-on-error: true
+          overwrite: true
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -122,10 +127,10 @@ jobs:
   assemble:
     needs: compile
     runs-on: [self-hosted, linux]
-    timeout-minutes: 120
+    timeout-minutes: 330
     env:
       SINDRE_NATIVE_MODE: assemble
-      SINDRE_ASSEMBLE_FROM: /workspace/sindre_ext/stages
+      SINDRE_ASSEMBLE_FROM: stages
       SINDRE_PROJECT: /home/elos/project/sindre_ext
       SINDRE_CUDA_REGISTRY: ${{ vars.SINDRE_CUDA_REGISTRY || 'docker.1ms.run' }}
       SINDRE_PYTHON_MIRROR: ${{ vars.SINDRE_PYTHON_MIRROR || 'aliyun' }}
@@ -144,46 +149,14 @@ jobs:
           getconf GNU_LIBC_VERSION
           docker version || echo "::warning::Docker daemon unavailable to runner"
       - uses: actions/download-artifact@v4
-        continue-on-error: true
+        if: env.SINDRE_STAGE_TRANSFER == 'artifact'
         with:
           pattern: linux-stage-*
           path: stages
-      - name: Recover and verify local stage handoffs
+      - name: Collect complete stages from this run, including successful earlier attempts
+        if: env.SINDRE_STAGE_TRANSFER == 'shared'
         shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p stages
-          handoff="/home/elos/project/sindre_ext/wheels/handoff/${{ github.run_id }}-${{ github.run_attempt }}"
-          missing=0
-          for group in core point-cloud graph render sparse geometry acceleration attention; do
-            target="stages/$group"
-            if test -f "$target/manifest.json"; then
-              continue
-            fi
-            found=""
-            while IFS= read -r manifest; do
-              artifact_dir="$(dirname "$manifest")"
-              artifact_name="$(basename "$artifact_dir")"
-              if [[ "$artifact_name" == "linux-stage-$group" ]]; then
-                found="$artifact_dir"
-                break
-              fi
-            done < <(find stages -type f -name manifest.json -print 2>/dev/null)
-            if [[ -n "$found" ]]; then
-              rm -rf "$target"
-              mkdir -p "$target"
-              cp -a "$found/." "$target/"
-            elif test -f "$handoff/$group/manifest.json"; then
-              rm -rf "$target"
-              mkdir -p "$target"
-              cp -a "$handoff/$group/." "$target/"
-            else
-              echo "::error::Missing stage handoff: $group"
-              missing=1
-            fi
-            test -f "$target/manifest.json" || missing=1
-          done
-          test "$missing" -eq 0
+        run: bash scripts/collect_linux_stages.sh
       - name: Assemble and run final ABI/architecture/GPU gate
         shell: bash
         run: bash scripts/runner_linux.sh
@@ -191,6 +164,8 @@ jobs:
         if: always()
         with:
           name: native-build-report
+          overwrite: true
+          if-no-files-found: error
           path: |
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/build-report.json
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/pack-report.json
@@ -217,6 +192,7 @@ jobs:
           wheels = list(root.glob("sindre_ext-*.whl"))
           assert len(wheels) == 1 and wheels[0].name == pack["wheel"] and wheels[0].stat().st_size > 0
           abi = json.loads((root / "linux-abi-report.json").read_text(encoding="utf-8"))
+          print(f"ABI status={abi['status']} ELF={abi['elf_objects_checked']} wheel={abi['wheel']} sha256={abi['sha256']}", flush=True)
           assert abi["status"] == "passed" and not abi["failures"] and abi["elf_objects_checked"] > 0
           assert abi["limits"] == {"GLIBC": "2.35", "GLIBCXX": "3.4.30", "CXXABI": "1.3.13"}
           digest = hashlib.sha256()
@@ -232,6 +208,7 @@ jobs:
         if: success() && steps.candidate.outputs.ready == 'true'
         with:
           name: linux-unified-candidate
+          overwrite: true
           path: /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/sindre_ext-*.whl
           if-no-files-found: error
           compression-level: 0

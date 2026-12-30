@@ -42,7 +42,13 @@ if ! flock -w 120 9; then
   exit 1
 fi
 printf 'pid=%s\nhost=%s\nstarted=%s\nmode=%s\n' "$$" "$(hostname)" "$(date -Is)" "$native_mode" > "$lock_owner"
-trap 'rm -f "$lock_owner"; flock -u 9' EXIT
+testenv=""
+cleanup() {
+  if [[ "$testenv" == /tmp/sindre-runtime-?????? ]]; then rm -rf -- "$testenv"; fi
+  rm -f -- "$lock_owner"
+  flock -u 9
+}
+trap cleanup EXIT
 # Ubuntu 22.04 is the minimum supported Linux runtime and build sysroot.
 # Do not silently build against a newer glibc even with GCC 12.
 source /etc/os-release
@@ -114,6 +120,11 @@ echo "Selected build Python=$py CUDA_HOME=$CUDA_HOME ARCH=$TORCH_CUDA_ARCH_LIST"
 # 从 venv 再创建 venv 不一定继承原 venv 的 site-packages，因此使用 --target。
 deps="$out/build-deps"
 mkdir -p "$deps"
+# Containers are ephemeral. Share only pip's download cache between jobs,
+# while keeping packages, installation targets and the host AI venv separate.
+if [[ -n "${SINDRE_BUILD_IMAGE:-}" ]]; then
+  export PIP_CACHE_DIR="$project/wheels/.pip-cache"
+fi
 "$py" -m pip install --disable-pip-version-check --target "$deps" "setuptools>=77.0.3" wheel packaging ninja pybind11 scikit-build-core trove-classifiers cmake Cython scipy einops pccm ccimport fire psutil typing_extensions
 export PYTHONPATH="$deps"
 export PATH="$compiler_bin:$deps/bin:$PATH"
@@ -135,7 +146,7 @@ if [[ "$native_mode" == stage ]]; then
 elif [[ "$native_mode" == assemble ]]; then
   assemble_from="${SINDRE_ASSEMBLE_FROM:-}"
   [[ -d "$assemble_from" ]] || { echo "::error::SINDRE_ASSEMBLE_FROM directory is required"; exit 2; }
-  "$py" scripts/build.py --assemble-from "$assemble_from" --output "$out" --scratch-dir "$scratch"
+  "$py" scripts/build.py --assemble-from "$(realpath "$assemble_from")" --output "$out" --scratch-dir "$scratch"
 else
   "$py" scripts/build.py --output "$out" --cache-dir "$project/wheels/.build-cache"
 fi
@@ -159,7 +170,6 @@ if [[ -n "${SINDRE_BUILD_IMAGE:-}" ]]; then
   unset PYTHONPATH
   export PYTHONNOUSERSITE=1
   testenv="$(mktemp -d /tmp/sindre-runtime-XXXXXX)"
-  trap 'rm -rf "$testenv"' EXIT
   "$py" -m venv --system-site-packages "$testenv"
   testpy="$testenv/bin/python"
   "$testpy" -m pip install --disable-pip-version-check "$wheel" pygltflib
