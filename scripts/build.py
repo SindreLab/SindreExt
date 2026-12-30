@@ -1,5 +1,6 @@
 """从上游源码逐项构建，全部通过后只发布一个统一 wheel。"""
 import argparse
+from contextlib import contextmanager
 from email.parser import Parser
 import json
 import os
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 from packaging.tags import sys_tags
@@ -386,9 +388,10 @@ def unpack_wheel(wheel, target, component=None):
                 "files": sorted(files)}
 
 
-def adapt_bundled_windows_versions(target, records):
+def adapt_bundled_versions(target, records):
     """使用实际上游 wheel 版本，避免依赖不存在的独立 dist-info。"""
-    if sys.platform != "win32" or "nvdiffrast" not in records:
+    # unpack_wheel relocates the upstream dist-info on every platform.
+    if "nvdiffrast" not in records:
         return
     record = records["nvdiffrast"]
     if canonicalize_name(record["distribution"]) != "nvdiffrast":
@@ -449,7 +452,7 @@ def pack_all(core, built, target, output, scratch):
         module = component["module"].split(".")[0]
         if not any(p == module or p.startswith(module + ".") for p in records[component["name"]]["roots"]):
             raise RuntimeError(f"缺少预期导入模块: {component['name']} -> {module}")
-    adapt_bundled_windows_versions(target, records)
+    adapt_bundled_versions(target, records)
     if sys.platform == "win32" and "flex_gemm" in records:
         adapt_windows_flex_gemm(target)
     # simple_knn 上游只有 namespace 包；将统一 wheel 中的包变为普通包，
@@ -637,7 +640,17 @@ def main():
                        "torch": str(torch.__version__), "cuda": torch.version.cuda,
                        "abi": torch.compiled_with_cxx11_abi(), "soabi": sysconfig.get_config_var("SOABI"),
                        "arch": os.environ.get("TORCH_CUDA_ARCH_LIST"), "packages": packages,
-                       "build_env": {k: os.environ.get(k) for k in ("CC", "CXX", "CUDA_HOME", "CFLAGS", "CXXFLAGS", "LDFLAGS", "NVCC_FLAGS")},
+                       "build_env": {k: os.environ.get(k) for k in (
+                           "CC", "CXX", "CUDA_HOME", "CUDACXX", "CUDAHOSTCXX", "NVCC_CCBIN",
+                           "SINDRE_BUILD_IMAGE", "SINDRE_BUILD_PYTHON",
+                           "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "NVCC_FLAGS",
+                           "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "CMAKE_ARGS", "CMAKE_TOOLCHAIN_FILE",
+                           "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")},
+                       "host_toolchain": {
+                           key: subprocess.check_output([os.environ[key], "--version"], text=True)
+                           for key in ("CC", "CXX") if os.environ.get(key)
+                       } if sys.platform.startswith("linux") else {},
+                       "libc": platform.libc_ver(),
                        "nvcc": subprocess.check_output([str(Path(os.environ["CUDA_HOME"])/"bin/nvcc"), "--version"], text=True)}
         key = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
         cache = args.cache_dir.resolve() / key
@@ -681,6 +694,49 @@ def main():
             identity["dependencies"] = [component_identity(dependencies[name]) for name in component["requires"]]
         return identity
 
+    @contextmanager
+    def cache_lock(folder):
+        """Serialize one component cache identity with bounded, diagnostic locking."""
+        lock_path = folder / ".lock"
+        owner_path = folder / ".lock.owner"
+        handle = lock_path.open("a+")
+        fcntl = None
+        acquired = False
+        try:
+            try:
+                import fcntl as _fcntl
+                fcntl = _fcntl
+            except ImportError:
+                # Windows has atomic replace but no portable stdlib advisory flock.
+                fcntl = None
+            if fcntl is not None:
+                deadline = time.monotonic() + 120.0
+                while True:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            detail = owner_path.read_text(encoding="utf-8", errors="replace") if owner_path.is_file() else "owner metadata unavailable"
+                            raise RuntimeError(f"cache lock timeout: {folder}; {detail}")
+                        time.sleep(0.5)
+                owner_tmp = folder / ".lock.owner.tmp"
+                owner_tmp.write_text(
+                    f"pid={os.getpid()}\nhost={os.uname().nodename if hasattr(os, 'uname') else 'windows'}\n"
+                    f"started={time.time()}\n",
+                    encoding="utf-8",
+                )
+                owner_tmp.replace(owner_path)
+            yield
+        finally:
+            if fcntl is not None and acquired:
+                try:
+                    owner_path.unlink(missing_ok=True)
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
     def cached(name, builder, identity):
         """按 ABI 环境与组件源码/适配版本缓存，并校验 wheel SHA256。"""
         if cache is None:
@@ -695,20 +751,25 @@ def main():
         identity_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         folder = cache / name / identity_key
         folder.mkdir(parents=True, exist_ok=True)
-        candidates = list(folder.glob("*.whl"))
-        checksum = folder / "sha256.txt"
-        if len(candidates) == 1 and checksum.is_file() and sha(candidates[0]) == checksum.read_text().strip():
-            print("Reusing verified wheel cache:", name, candidates[0], flush=True)
-            return candidates[0]
-        wheel = builder()
-        for path in candidates:
-            path.unlink()
-        dest = folder / wheel.name
-        tmp = folder / (wheel.name + ".tmp")
-        shutil.copy2(wheel, tmp)
-        tmp.replace(dest)
-        checksum.write_text(sha(dest), encoding="utf-8")
-        return dest
+        with cache_lock(folder):
+            candidates = list(folder.glob("*.whl"))
+            checksum = folder / "sha256.txt"
+            if len(candidates) == 1 and checksum.is_file() and sha(candidates[0]) == checksum.read_text().strip():
+                print("Reusing verified wheel cache:", name, candidates[0], flush=True)
+                return candidates[0]
+            wheel = builder()
+            for path in candidates:
+                path.unlink()
+            dest = folder / wheel.name
+            tmp = folder / (wheel.name + ".tmp")
+            tmp.unlink(missing_ok=True)
+            shutil.copy2(wheel, tmp)
+            tmp.replace(dest)
+            checksum_tmp = folder / (checksum.name + ".tmp")
+            checksum_tmp.unlink(missing_ok=True)
+            checksum_tmp.write_text(sha(dest), encoding="utf-8")
+            checksum_tmp.replace(checksum)
+            return dest
 
     scratch_root = args.scratch_dir.resolve() if args.scratch_dir else output
     scratch_root.mkdir(parents=True, exist_ok=True)

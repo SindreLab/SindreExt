@@ -1,9 +1,9 @@
-# 注册的 Linux GPU runner，优先使用 elos 的 AI .venv。
+# Linux GPU runner: native Jammy or isolated Jammy CUDA container.
 name: Native CUDA wheel
 on:
   push:
-    branches: ["feat/unified-cuda-extensions", "feat/unified-release-storage"]
-    paths: [".github/workflows/native-ci.yml", "scripts/runner_build.sh", "scripts/build.py", "library/components.json", "sindre_ext/manifest.json", "tests/native_smoke.py", "scripts/audit_cuda_arch.py"]
+    branches: ["feat/unified-cuda-extensions", "feat/unified-release-storage", "fix/linux-glibcxx-ubuntu2204"]
+    paths: [".github/workflows/native-ci.yml", "scripts/runner_build.sh", "scripts/runner_linux.sh", "scripts/collect_linux_stages.sh", "tests/test_linux_stages.py", "scripts/linux-cuda.Dockerfile", "scripts/fetch_cuda_wheels.py", "scripts/build.py", "library/components.json", "sindre_ext/manifest.json", "tests/native_smoke.py", "scripts/audit_cuda_arch.py", "scripts/audit_linux_abi.py", "tests/test_linux_abi.py", "tests/test_linux_runner.py", "tests/test_linux_wheel_download.py"]
   workflow_dispatch:
     inputs:
       save_draft:
@@ -15,11 +15,70 @@ permissions:
 concurrency:
   group: sindre-ext-local-gpu
   cancel-in-progress: ${{ contains(github.event.head_commit.message, '[restart-native]') }}
+env:
+  # Ordinary pip installs use TUNA in BuildKit, native Jammy and the GPU
+  # container. Direct CUDA wheel downloads keep authoritative hash checks.
+  SINDRE_PIP_MIRROR: ${{ vars.SINDRE_PIP_MIRROR || 'tsinghua' }}
+  SINDRE_CUDA_REGISTRY: ${{ vars.SINDRE_CUDA_REGISTRY || 'docker.1ms.run' }}
+  SINDRE_CUDA_WHEEL_MIRROR: ${{ vars.SINDRE_CUDA_WHEEL_MIRROR || vars.SINDRE_PYTHON_MIRROR || 'aliyun' }}
+  # These Linux runners share the project wheel volume. Select artifact for
+  # independent machines. In either mode the final audited wheel is uploaded.
+  SINDRE_STAGE_TRANSFER: ${{ vars.SINDRE_STAGE_TRANSFER || 'shared' }}
+  ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS: "1800000"
+  # The runner took 5–7 minutes per 8 MiB block. Two streams only uploaded
+  # 152 MiB in an hour. Allow 16 blocks in flight for the unified wheel.
+  ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY: "16"
 jobs:
-  native:
+  abi-tests:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          [[ "$SINDRE_STAGE_TRANSFER" == shared || "$SINDRE_STAGE_TRANSFER" == artifact ]]
+          bash -n scripts/collect_linux_stages.sh
+          bash -n scripts/runner_linux.sh
+          bash -n scripts/runner_build.sh
+          python3 -m unittest discover -s tests -p 'test_linux_*.py' -v
+  compile:
+    needs: abi-tests
     runs-on: [self-hosted, linux]
-    timeout-minutes: 720
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - group: core
+            components: "pointops pointops2 pointgroup_ops diso"
+            submodule: "library/diso"
+          - group: point-cloud
+            components: "pytorch3d pointnet2_ops simple_knn vox2seq"
+            submodule: "library/pytorch3d"
+          - group: graph
+            components: "pyg_lib torch_scatter torch_sparse torch_cluster torch_spline_conv"
+            submodule: ""
+          - group: render
+            components: "diff_gaussian_rasterization custom_rasterizer nvdiffrec"
+            submodule: ""
+          - group: sparse
+            components: "cumm spconv"
+            submodule: ""
+          - group: geometry
+            components: "nvdiffrast cumesh flex_gemm o_voxel"
+            submodule: ""
+          - group: acceleration
+            components: "xformers bitsandbytes"
+            submodule: ""
+          - group: attention
+            components: "flash_attn"
+            submodule: "library/flash-attention"
     env:
+      SINDRE_NATIVE_MODE: stage
+      SINDRE_STAGE_NAME: ${{ matrix.group }}
+      SINDRE_COMPONENTS: ${{ matrix.components }}
+      SELECTED_SUBMODULE: ${{ matrix.submodule }}
       SINDRE_PROJECT: /home/elos/project/sindre_ext
       TORCH_CUDA_ARCH_LIST: "8.6;8.9;12.0+PTX"
       MAX_JOBS: "8"
@@ -29,45 +88,102 @@ jobs:
         with:
           submodules: false
           persist-credentials: false
-      - name: Initialize retained native submodules
-        timeout-minutes: 20
-        run: |
-          # 仅清理 Actions 独立 checkout，不触碰 SINDRE_PROJECT 或 AI venv。
-          # 自托管 runner 会保留旧子模块工作树；退役组件和 ROCm CK 不参与 CUDA 构建。
-          git submodule deinit -f -- library/CLIP library/MONAI
-          git submodule update --init --force --recursive library/pytorch3d library/diso
-          git submodule update --init --force library/flash-attention
-          git -C library/flash-attention submodule deinit -f -- csrc/composable_kernel
-          git -C library/flash-attention submodule update --init --force csrc/cutlass
-          git submodule foreach --recursive 'git clean -ffdx'
-          git submodule status --recursive
-          dirty="$(git status --porcelain --untracked-files=no --ignore-submodules=none)"
-          if [[ -n "$dirty" ]]; then
-            printf '%s\n' "$dirty"
-            git submodule foreach --recursive 'git status --short --untracked-files=no'
-            echo "::error::Actions checkout contains tracked changes after initialization"
-            exit 1
-          fi
-      - name: Detect existing CUDA environment and build
+      - name: Report host and container capability
         shell: bash
-        run: bash scripts/runner_build.sh
+        run: |
+          cat /etc/os-release
+          getconf GNU_LIBC_VERSION
+          docker version || echo "::warning::Docker daemon unavailable to runner"
+      - name: Initialize selected native submodules
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          if [[ -n "${SELECTED_SUBMODULE:-}" ]]; then
+            git submodule update --init --force --recursive "$SELECTED_SUBMODULE"
+            if [[ "$SELECTED_SUBMODULE" == "library/flash-attention" ]]; then
+              git -C library/flash-attention submodule deinit -f -- csrc/composable_kernel || true
+              git -C library/flash-attention submodule update --init --force csrc/cutlass
+            fi
+          fi
+          git submodule foreach --recursive 'git clean -ffdx'
+          dirty="$(git status --porcelain --untracked-files=no --ignore-submodules=none)"
+          [[ -z "$dirty" ]] || { printf '%s\\n' "$dirty"; exit 1; }
+      - name: Build verified stage
+        shell: bash
+        run: bash scripts/runner_linux.sh
+      - name: Record successful handoff on the shared wheel volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SINDRE_PROJECT/wheels/runner/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/stage-$SINDRE_STAGE_NAME/stage"
+          test -s manifest.json
+          sha256sum manifest.json > ../stage.sha256.tmp
+          mv ../stage.sha256.tmp ../stage.sha256
+      - uses: actions/upload-artifact@v4
+        if: env.SINDRE_STAGE_TRANSFER == 'artifact'
+        with:
+          name: linux-stage-${{ matrix.group }}
+          path: /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/stage-${{ matrix.group }}/stage/
+          overwrite: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  assemble:
+    needs: compile
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 330
+    env:
+      SINDRE_NATIVE_MODE: assemble
+      SINDRE_ASSEMBLE_FROM: stages
+      SINDRE_PROJECT: /home/elos/project/sindre_ext
+      TORCH_CUDA_ARCH_LIST: "8.6;8.9;12.0+PTX"
+      MAX_JOBS: "8"
+      CMAKE_BUILD_PARALLEL_LEVEL: "8"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Report host and container capability
+        shell: bash
+        run: |
+          cat /etc/os-release
+          getconf GNU_LIBC_VERSION
+          docker version || echo "::warning::Docker daemon unavailable to runner"
+      - uses: actions/download-artifact@v4
+        if: env.SINDRE_STAGE_TRANSFER == 'artifact'
+        with:
+          pattern: linux-stage-*
+          path: stages
+      - name: Collect complete stages from this run, including successful earlier attempts
+        if: env.SINDRE_STAGE_TRANSFER == 'shared'
+        shell: bash
+        run: bash scripts/collect_linux_stages.sh
+      - name: Assemble and run final ABI/architecture/GPU gate
+        shell: bash
+        run: bash scripts/runner_linux.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-build-report
+          overwrite: true
+          if-no-files-found: error
           path: |
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/build-report.json
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/pack-report.json
             /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/cuda-arch-report.json
-
-      - name: Verify Linux wheel exists and architecture audit passed
+            /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/linux-abi-report.json
+            /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-smoke.sha256
+            /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/native-build.log
+      - name: Verify exact Linux wheel passed ABI, architecture and GPU smoke
         id: candidate
-        if: always() && !cancelled() && (github.ref == 'refs/heads/feat/unified-release-storage' || inputs.save_draft == true)
+        if: success()
         shell: bash
         run: |
           root="/home/elos/project/sindre_ext/wheels/runner/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           python3 - "$root" <<'PY'
-          import json, os, sys
+          import hashlib, json, os, sys
           from pathlib import Path
           root = Path(sys.argv[1])
           pack = json.loads((root / "pack-report.json").read_text(encoding="utf-8"))
@@ -78,21 +194,32 @@ jobs:
           assert all(x["status"] in ("covered", "partial_binary_coverage") for x in audit.values())
           wheels = list(root.glob("sindre_ext-*.whl"))
           assert len(wheels) == 1 and wheels[0].name == pack["wheel"] and wheels[0].stat().st_size > 0
+          abi = json.loads((root / "linux-abi-report.json").read_text(encoding="utf-8"))
+          print(f"ABI status={abi['status']} ELF={abi['elf_objects_checked']} wheel={abi['wheel']} sha256={abi['sha256']}", flush=True)
+          assert abi["status"] == "passed" and not abi["failures"] and abi["elf_objects_checked"] > 0
+          assert abi["limits"] == {"GLIBC": "2.35", "GLIBCXX": "3.4.30", "CXXABI": "1.3.13"}
+          digest = hashlib.sha256()
+          with wheels[0].open("rb") as stream:
+              for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                  digest.update(chunk)
+          assert abi["wheel"] == wheels[0].name and abi["sha256"] == digest.hexdigest()
+          assert (root / "native-smoke.sha256").read_text().split()[0] == digest.hexdigest()
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("ready=true", file=out)
           PY
       - uses: actions/upload-artifact@v4
-        if: always() && !cancelled() && steps.candidate.outputs.ready == 'true'
+        if: success() && steps.candidate.outputs.ready == 'true'
         with:
           name: linux-unified-candidate
+          overwrite: true
           path: /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/sindre_ext-*.whl
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
   store_draft:
-    if: always() && !cancelled() && (github.ref == 'refs/heads/feat/unified-release-storage' || inputs.save_draft == true)
-    needs: native
+    if: success() && (github.ref == 'refs/heads/feat/unified-release-storage' || (github.event_name == 'workflow_dispatch' && inputs.save_draft == true))
+    needs: assemble
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -104,7 +231,7 @@ jobs:
         with:
           name: linux-unified-candidate
           path: candidate
-      - name: Save Linux audited candidate without claiming GPU pass
+      - name: Save ABI and GPU validated Linux candidate
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/store_unified_draft.sh linux candidate
