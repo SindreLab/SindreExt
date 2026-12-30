@@ -16,6 +16,11 @@ concurrency:
   group: sindre-ext-local-gpu
   cancel-in-progress: ${{ contains(github.event.head_commit.message, '[restart-native]') }}
 env:
+  # Ordinary pip installs use TUNA in BuildKit, native Jammy and the GPU
+  # container. Direct CUDA wheel downloads keep authoritative hash checks.
+  SINDRE_PIP_MIRROR: ${{ vars.SINDRE_PIP_MIRROR || 'tsinghua' }}
+  SINDRE_CUDA_REGISTRY: ${{ vars.SINDRE_CUDA_REGISTRY || 'docker.1ms.run' }}
+  SINDRE_CUDA_WHEEL_MIRROR: ${{ vars.SINDRE_CUDA_WHEEL_MIRROR || vars.SINDRE_PYTHON_MIRROR || 'aliyun' }}
   # These Linux runners share the project wheel volume. Select artifact for
   # independent machines. In either mode the final audited wheel is uploaded.
   SINDRE_STAGE_TRANSFER: ${{ vars.SINDRE_STAGE_TRANSFER || 'shared' }}
@@ -73,8 +78,6 @@ jobs:
       SINDRE_COMPONENTS: ${{ matrix.components }}
       SELECTED_SUBMODULE: ${{ matrix.submodule }}
       SINDRE_PROJECT: /home/elos/project/sindre_ext
-      SINDRE_CUDA_REGISTRY: ${{ vars.SINDRE_CUDA_REGISTRY || 'docker.1ms.run' }}
-      SINDRE_PYTHON_MIRROR: ${{ vars.SINDRE_PYTHON_MIRROR || 'aliyun' }}
       TORCH_CUDA_ARCH_LIST: "8.6;8.9;12.0+PTX"
       MAX_JOBS: "8"
       CMAKE_BUILD_PARALLEL_LEVEL: "8"
@@ -132,8 +135,6 @@ jobs:
       SINDRE_NATIVE_MODE: assemble
       SINDRE_ASSEMBLE_FROM: stages
       SINDRE_PROJECT: /home/elos/project/sindre_ext
-      SINDRE_CUDA_REGISTRY: ${{ vars.SINDRE_CUDA_REGISTRY || 'docker.1ms.run' }}
-      SINDRE_PYTHON_MIRROR: ${{ vars.SINDRE_PYTHON_MIRROR || 'aliyun' }}
       TORCH_CUDA_ARCH_LIST: "8.6;8.9;12.0+PTX"
       MAX_JOBS: "8"
       CMAKE_BUILD_PARALLEL_LEVEL: "8"

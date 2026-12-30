@@ -39,6 +39,10 @@ class ContainerRunnerTest(unittest.TestCase):
                     "SINDRE_PROJECT": str(self.project), "SINDRE_LINUX_MODE": "container",
                     "MOCK_LOG": str(self.log), "SINDRE_CUDA_REGISTRY": "docker.1ms.run", "SINDRE_PYTHON_MIRROR": "aliyun"}
 
+        # Keep an enclosing workflow's mirror selection out of override tests.
+        self.env.pop("SINDRE_PIP_MIRROR", None)
+        self.env.pop("SINDRE_CUDA_WHEEL_MIRROR", None)
+
     def run_dispatcher(self, **overrides):
         result = subprocess.run(["bash", "scripts/runner_linux.sh"], cwd=ROOT,
                                 env={**self.env, **overrides}, text=True,
@@ -69,6 +73,29 @@ class ContainerRunnerTest(unittest.TestCase):
         self.assertEqual(len(image_args), 1)
         self.assertRegex(image_args[0], r"^SINDRE_BUILD_IMAGE=sindre-ext-cuda128-jammy:[0-9a-f]+-aliyun$")
         self.assertNotIn("SINDRE_BUILD_IMAGE=sha256:", run)
+
+    def test_tsinghua_pip_and_pinned_cuda_have_independent_sources(self):
+        self.env.pop("SINDRE_PYTHON_MIRROR")
+        self.env.pop("SINDRE_CUDA_REGISTRY")
+        result, calls = self.run_dispatcher(SINDRE_CUDA_WHEEL_MIRROR="aliyun")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        index = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+        self.assertIn("CUDA_REGISTRY=docker.1ms.run", calls[1])
+        self.assertIn("PYTHON_MIRROR=aliyun", calls[1])
+        self.assertIn("PYTHON_INDEX_URL=" + index, calls[1])
+        self.assertIn("PIP_INDEX_URL=" + index, calls[4])
+
+    def test_runner_pip_choice_overrides_legacy_mirror(self):
+        result, calls = self.run_dispatcher(SINDRE_PIP_MIRROR="tsinghua", PIP_INDEX_URL="https://ambient.invalid/simple")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PYTHON_INDEX_URL=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple", calls[1])
+        self.assertIn("PIP_INDEX_URL=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple", calls[4])
+
+    def test_reject_unknown_pip_mirror_before_launch(self):
+        self.log.touch()
+        result, calls = self.run_dispatcher(SINDRE_PIP_MIRROR="unknown")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(calls, [])
 
     def test_official_registry_override(self):
         result, calls = self.run_dispatcher(SINDRE_CUDA_REGISTRY="docker.io")
