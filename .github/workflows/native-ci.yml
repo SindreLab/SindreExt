@@ -98,11 +98,23 @@ jobs:
       - name: Build verified stage
         shell: bash
         run: bash scripts/runner_linux.sh
+      - name: Save local resumable stage handoff
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_stage="/home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/stage-${{ matrix.group }}/stage"
+          handoff="/home/elos/project/sindre_ext/wheels/handoff/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.group }}"
+          test -f "$source_stage/manifest.json"
+          mkdir -p "$handoff"
+          cp -a "$source_stage/." "$handoff/"
+          test -f "$handoff/manifest.json"
       - uses: actions/upload-artifact@v4
         if: success()
         with:
           name: linux-stage-${{ matrix.group }}
           path: /home/elos/project/sindre_ext/wheels/runner/${{ github.run_id }}-${{ github.run_attempt }}/stage-${{ matrix.group }}/stage/
+          continue-on-error: true
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -132,9 +144,46 @@ jobs:
           getconf GNU_LIBC_VERSION
           docker version || echo "::warning::Docker daemon unavailable to runner"
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           pattern: linux-stage-*
           path: stages
+      - name: Recover and verify local stage handoffs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stages
+          handoff="/home/elos/project/sindre_ext/wheels/handoff/${{ github.run_id }}-${{ github.run_attempt }}"
+          missing=0
+          for group in core point-cloud graph render sparse geometry acceleration attention; do
+            target="stages/$group"
+            if test -f "$target/manifest.json"; then
+              continue
+            fi
+            found=""
+            while IFS= read -r manifest; do
+              artifact_dir="$(dirname "$manifest")"
+              artifact_name="$(basename "$artifact_dir")"
+              if [[ "$artifact_name" == "linux-stage-$group" ]]; then
+                found="$artifact_dir"
+                break
+              fi
+            done < <(find stages -type f -name manifest.json -print 2>/dev/null)
+            if [[ -n "$found" ]]; then
+              rm -rf "$target"
+              mkdir -p "$target"
+              cp -a "$found/." "$target/"
+            elif test -f "$handoff/$group/manifest.json"; then
+              rm -rf "$target"
+              mkdir -p "$target"
+              cp -a "$handoff/$group/." "$target/"
+            else
+              echo "::error::Missing stage handoff: $group"
+              missing=1
+            fi
+            test -f "$target/manifest.json" || missing=1
+          done
+          test "$missing" -eq 0
       - name: Assemble and run final ABI/architecture/GPU gate
         shell: bash
         run: bash scripts/runner_linux.sh
